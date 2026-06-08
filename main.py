@@ -8,7 +8,7 @@ import pandas as pd
 
 from config import (
     CLIENT_ID, CLIENT_SECRET, TENANT_ID,
-    SITE, INPUT_FOLDER, EXCEL_FILE,
+    SITE, INPUT_FOLDER, ARCHIVE_FOLDER, EXCEL_FILE,
 )
 
 
@@ -21,6 +21,22 @@ def get_token():
         "grant_type": "client_credentials",
     }
     return requests.post(url, data=data).json()["access_token"]
+
+
+def get_drive_id(token) -> str:
+    url = f"https://graph.microsoft.com/v1.0/sites/{SITE}:/sites/root:/drive"
+    return requests.get(url, headers={"Authorization": f"Bearer {token}"}).json()["id"]
+
+
+def move_to_archive(token: str, drive_id: str, item_id: str, filename: str):
+    url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{item_id}"
+    body = {
+        "parentReference": {"path": f"/drive/root:{ARCHIVE_FOLDER}"},
+        "name": filename,
+    }
+    resp = requests.patch(url, json=body, headers={"Authorization": f"Bearer {token}"})
+    if resp.status_code not in (200, 201):
+        print(f"⚠️  Archivieren fehlgeschlagen für {filename}: {resp.status_code} {resp.text}")
 
 
 def get_files(token):
@@ -84,9 +100,11 @@ def extract(text: str) -> dict:
 
 def main():
     token = get_token()
+    drive_id = get_drive_id(token)
     files = get_files(token)
 
-    pdf_map: dict[str, str] = {}
+    # key -> (combined_text, [(item_id, filename), ...])
+    pdf_map: dict[str, tuple[str, list]] = {}
 
     for f in files:
         if ".pdf" not in f["name"].lower():
@@ -100,14 +118,17 @@ def main():
             print(f"⚠️  Kein Schlüssel gefunden in: {f['name']}")
             continue
 
-        pdf_map[key] = pdf_map.get(key, "") + text
+        existing_text, items = pdf_map.get(key, ("", []))
+        pdf_map[key] = (existing_text + text, items + [(f["id"], f["name"])])
 
     try:
         df = pd.read_excel(EXCEL_FILE)
     except FileNotFoundError:
         df = pd.DataFrame()
 
-    for key, text in pdf_map.items():
+    archived_items: list[tuple[str, str]] = []
+
+    for key, (text, items) in pdf_map.items():
         data = extract(text)
 
         if "Rechnungs-Nr." in df.columns and data["Rechnungs-Nr."] in df["Rechnungs-Nr."].astype(str).values:
@@ -115,8 +136,14 @@ def main():
             continue
 
         df = pd.concat([df, pd.DataFrame([data])], ignore_index=True)
+        archived_items.extend(items)
 
     df.to_excel(EXCEL_FILE, index=False)
+
+    for item_id, filename in archived_items:
+        move_to_archive(token, drive_id, item_id, filename)
+        print(f"📦 Archiviert: {filename}")
+
     print("✅ Fertig")
 
 
